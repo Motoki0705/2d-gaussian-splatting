@@ -160,7 +160,7 @@ class GaussianExtractor(object):
         print(f"Use at least {2.0 * self.radius:.2f} for depth_trunc")
 
     @torch.no_grad()
-    def extract_mesh_bounded(self, voxel_size=0.004, sdf_trunc=0.02, depth_trunc=3, mask_backgrond=True, *, stream_rgbd=False):
+    def extract_mesh_bounded(self, voxel_size=0.004, sdf_trunc=0.02, depth_trunc=3, mask_backgrond=True, *, stream_rgbd=False, region=None):
         """
         Perform TSDF fusion given a fixed depth range, used in the paper.
         
@@ -197,16 +197,31 @@ class GaussianExtractor(object):
             if mask_backgrond and camera.gt_alpha_mask is not None:
                 depth[camera.gt_alpha_mask.to(depth.device) < 0.5] = 0
 
+            depth_array = depth[0].cpu().numpy()
+            if region is not None:
+                depth_array = region.mask_depth(
+                    depth_array, *cam_o3d.intrinsic.get_focal_length(),
+                    *cam_o3d.intrinsic.get_principal_point(), cam_o3d.extrinsic,
+                )
+
             # make open3d rgbd
             rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
                 o3d.geometry.Image(np.asarray(np.clip(rgb.permute(1,2,0).cpu().numpy(), 0.0, 1.0) * 255, order="C", dtype=np.uint8)),
-                o3d.geometry.Image(np.asarray(depth.permute(1,2,0).cpu().numpy(), order="C")),
+                o3d.geometry.Image(np.asarray(depth_array, order="C")),
                 depth_trunc = depth_trunc, convert_rgb_to_intensity=False,
                 depth_scale = 1.0
             )
 
+            if region is not None:
+                samples = o3d.geometry.PointCloud.create_from_depth_image(
+                    rgbd.depth, cam_o3d.intrinsic, cam_o3d.extrinsic,
+                    depth_scale=1000.0, depth_trunc=1000.0, stride=4,
+                )
+                region.add_world_points(np.asarray(samples.points))
             volume.integrate(rgbd, intrinsic=cam_o3d.intrinsic, extrinsic=cam_o3d.extrinsic)
 
+        if region is not None:
+            print(f"TSDF allocated blocks: {region.block_count}", flush=True)
         print("Extracting TSDF triangle mesh", flush=True)
         mesh = volume.extract_triangle_mesh()
         return mesh
