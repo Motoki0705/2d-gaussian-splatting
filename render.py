@@ -34,6 +34,7 @@ if __name__ == "__main__":
     parser.add_argument("--skip_train", action="store_true")
     parser.add_argument("--skip_test", action="store_true")
     parser.add_argument("--skip_mesh", action="store_true")
+    parser.add_argument("--stream_tsdf", action="store_true", help="Fuse each camera immediately in bounded mesh-only mode")
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--render_path", action="store_true")
     parser.add_argument("--voxel_size", default=-1.0, type=float, help='Mesh: voxel size for TSDF')
@@ -43,6 +44,11 @@ if __name__ == "__main__":
     parser.add_argument("--unbounded", action="store_true", help='Mesh: using unbounded mode for meshing')
     parser.add_argument("--mesh_res", default=1024, type=int, help='Mesh: resolution for unbounded mesh extraction')
     args = get_combined_args(parser)
+    if args.stream_tsdf and not (
+        args.skip_train and args.skip_test and not args.render_path
+        and not args.skip_mesh and not args.unbounded
+    ):
+        parser.error("--stream_tsdf requires bounded meshing with no image or path exports")
     print("Rendering " + args.model_path)
 
 
@@ -88,7 +94,12 @@ if __name__ == "__main__":
         os.makedirs(train_dir, exist_ok=True)
         # set the active_sh to 0 to export only diffuse texture
         gaussExtractor.gaussians.active_sh_degree = 0
-        gaussExtractor.reconstruction(scene.getTrainCameras())
+        train_cameras = scene.getTrainCameras()
+        if args.stream_tsdf:
+            for camera in train_cameras:
+                # Camera shape, projection and alpha mask are retained for fusion.
+                camera.original_image = None
+        gaussExtractor.reconstruction(train_cameras, cache_rgbd=not args.stream_tsdf)
         # extract the mesh and save
         if args.unbounded:
             name = 'fuse_unbounded.ply'
@@ -98,7 +109,10 @@ if __name__ == "__main__":
             depth_trunc = (gaussExtractor.radius * 2.0) if args.depth_trunc < 0  else args.depth_trunc
             voxel_size = (depth_trunc / args.mesh_res) if args.voxel_size < 0 else args.voxel_size
             sdf_trunc = 5.0 * voxel_size if args.sdf_trunc < 0 else args.sdf_trunc
-            mesh = gaussExtractor.extract_mesh_bounded(voxel_size=voxel_size, sdf_trunc=sdf_trunc, depth_trunc=depth_trunc)
+            mesh = gaussExtractor.extract_mesh_bounded(
+                voxel_size=voxel_size, sdf_trunc=sdf_trunc, depth_trunc=depth_trunc,
+                stream_rgbd=args.stream_tsdf,
+            )
         
         o3d.io.write_triangle_mesh(os.path.join(train_dir, name), mesh)
         print("mesh saved at {}".format(os.path.join(train_dir, name)))

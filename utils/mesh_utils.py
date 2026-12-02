@@ -117,12 +117,15 @@ class GaussianExtractor(object):
         self.viewpoint_stack = []
 
     @torch.no_grad()
-    def reconstruction(self, viewpoint_stack):
+    def reconstruction(self, viewpoint_stack, *, cache_rgbd=True):
         """
         reconstruct radiance field given cameras
         """
         self.clean()
         self.viewpoint_stack = viewpoint_stack
+        if not cache_rgbd:
+            self.estimate_bounding_sphere()
+            return
         for i, viewpoint_cam in tqdm(enumerate(self.viewpoint_stack), desc="reconstruct radiance fields"):
             render_pkg = self.render(viewpoint_cam, self.gaussians)
             rgb = render_pkg['render']
@@ -157,7 +160,7 @@ class GaussianExtractor(object):
         print(f"Use at least {2.0 * self.radius:.2f} for depth_trunc")
 
     @torch.no_grad()
-    def extract_mesh_bounded(self, voxel_size=0.004, sdf_trunc=0.02, depth_trunc=3, mask_backgrond=True):
+    def extract_mesh_bounded(self, voxel_size=0.004, sdf_trunc=0.02, depth_trunc=3, mask_backgrond=True, *, stream_rgbd=False):
         """
         Perform TSDF fusion given a fixed depth range, used in the paper.
         
@@ -180,12 +183,19 @@ class GaussianExtractor(object):
         )
 
         for i, cam_o3d in tqdm(enumerate(to_cam_open3d(self.viewpoint_stack)), desc="TSDF integration progress"):
-            rgb = self.rgbmaps[i]
-            depth = self.depthmaps[i]
+            camera = self.viewpoint_stack[i]
+            if stream_rgbd:
+                render_pkg = self.render(camera, self.gaussians)
+                rgb = render_pkg['render'].cpu()
+                depth = render_pkg['surf_depth'].cpu()
+                del render_pkg
+            else:
+                rgb = self.rgbmaps[i]
+                depth = self.depthmaps[i]
             
             # if we have mask provided, use it
-            if mask_backgrond and (self.viewpoint_stack[i].gt_alpha_mask is not None):
-                depth[(self.viewpoint_stack[i].gt_alpha_mask < 0.5)] = 0
+            if mask_backgrond and camera.gt_alpha_mask is not None:
+                depth[camera.gt_alpha_mask.to(depth.device) < 0.5] = 0
 
             # make open3d rgbd
             rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
@@ -197,6 +207,7 @@ class GaussianExtractor(object):
 
             volume.integrate(rgbd, intrinsic=cam_o3d.intrinsic, extrinsic=cam_o3d.extrinsic)
 
+        print("Extracting TSDF triangle mesh", flush=True)
         mesh = volume.extract_triangle_mesh()
         return mesh
 
